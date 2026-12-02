@@ -666,8 +666,15 @@
 
     // bexio refuse certains caractères typographiques (tiret long « — ») dans les titres : « disallowedEmoji »
     // Description de ligne propre pour bexio : espaces normalisés, coupe sans laisser de ponctuation/espace final, jamais vide
+// Texte visuellement identique mais refusé par le formulaire bexio : caractères invisibles (espace de largeur nulle,
+// trait d'union conditionnel, joint d'emoji, BOM, sélecteurs de variante…) souvent glissés par l'IA ou un copier-coller.
+// L'API les accepte, mais l'interface bexio bloque « Enregistrer » tant que l'utilisateur n'a pas effacé et retapé le texte.
+const sansInvisibles = (t) => String(t ?? "")
+  .normalize("NFC") // accents décomposés (e + ◌̀) -> caractère unique, comme une saisie clavier
+  .replace(/[\p{Cf}\uFE00-\uFE0F\u{E0100}-\u{E01EF}\u034F\u115F\u1160\u3164\uFFA0]/gu, "") // caractères de format / invisibles
+  .replace(/[\p{Cc}\p{Zs}\u2028\u2029]/gu, " "); // contrôles et espaces exotiques (insécable, fine…) -> espace normal
 const nettoyerTitre = (t, max) => {
-  const propre = (t || "").replace(/[\u0000-\u001f\u00a0]+/g, " ").replace(/\s+/g, " ").trim();
+  const propre = sansInvisibles(t).replace(/\s+/g, " ").trim();
   // Coupe uniquement entre deux mots : jamais de mot tronqué (bexio refuse les mots coupés)
   const mots = propre.split(" ");
   let res = "";
@@ -684,13 +691,13 @@ const nettoyerTitre = (t, max) => {
 };
 // Libellé court d'un compte : « Achats de marchandises commerciales » -> « Marchandises commerciales »
 const libelleCourtCompte = (t) => {
-  let c = (t || "").replace(/^\s*achats?\s+(de |d'|des |du )?/i, "").trim();
+  let c = sansInvisibles(t).replace(/\s+/g, " ").replace(/^\s*achats?\s+(de |d'|des |du )?/i, "").trim();
   // Tout en français : un mot anglais (« food ») est souligné en rouge par le correcteur bexio
   c = c.replace(/\bnon[\s-]?food\b/gi, "non alimentaire").replace(/\bfood\b/gi, "alimentaire");
   c = c.replace(/^mati[eè]res?\s+(non alimentaire)/i, "$1");
   return c ? c.charAt(0).toUpperCase() + c.slice(1) : (t || "");
 };
-const texteBexio = (t) => (t || "").replace(/[\u2013\u2014]/g, "-");
+const texteBexio = (t) => sansInvisibles(t).replace(/[\u2010-\u2015\u2212]/g, "-").replace(/ {2,}/g, " ");
 
     // "JJ.MM.AAAA" -> "AAAA-MM-JJ" (null si illisible)
     const dateVersIso = (t) => {
@@ -1819,7 +1826,7 @@ Important : pour chaque ticket/facture, ventile chaque ligne d'article vers le b
             item_net: true,
             attachment_ids: attachmentIds,
             address: {
-              lastname_company: (d.fournisseur || "").slice(0, 80),
+              lastname_company: texteBexio(d.fournisseur).trim().slice(0, 80),
               type: "COMPANY",
             },
             line_items: lignes.map((l, i) => ({
@@ -1844,7 +1851,7 @@ Important : pour chaque ticket/facture, ventile chaque ligne d'article vers le b
               amount: r2(totals(d).ttc),
               salary_payment: false,
               fee: 0, // champ « fee » obligatoire dans le formulaire de paiement bexio (sinon « Ces champs doivent encore être remplis : fee »)
-              ...(pm === "IBAN" && d.iban ? { iban: d.iban.replace(/\s/g, ""), name: d.fournisseur.slice(0, 70) } : {}),
+              ...(pm === "IBAN" && d.iban ? { iban: d.iban.replace(/\s/g, ""), name: texteBexio(d.fournisseur).trim().slice(0, 70) } : {}),
               ...(pm === "QR" && d.reference_no ? { reference_no: d.reference_qr } : {}),
             },
           };
