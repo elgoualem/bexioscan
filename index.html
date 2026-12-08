@@ -1940,6 +1940,12 @@ Important : pour chaque ticket/facture, ventile chaque ligne d'article vers le b
           const payloadManuel = JSON.parse(JSON.stringify(payload));
           payload.manual_amount = false;
           delete payload.amount_man;
+          // Total calculé (manual_amount = false) : bexio EXIGE amount_calc. Sans lui, la facture est créée avec un total vide
+          // (« big.js Invalid number » dans la console bexio) et le formulaire refuse d'enregistrer tant qu'on n'a pas
+          // changé puis remis un taux de TVA, ce qui force bexio à recalculer. On l'envoie donc, calculé comme bexio :
+          // TVA arrondie au centime ligne par ligne, puis somme des montants nets + TVA.
+          payload.amount_calc = r2(payload.line_items.reduce((t, li) => t + r2(li.amount) + r2(li.tax_calculated), 0));
+          if (payload.payment) payload.payment.amount = payload.amount_calc;
           // Le N° de la facture dans bexio (document_no) = le même numéro interne que la Référence (ex: gavril26/001).
           // Si bexio refuse ce champ (numérotation automatique imposée, numéro déjà pris…), on retente sans lui.
           const postBill = (body) => fetch(`/bexio-proxy?path=/4.0/purchase/bills`, {
