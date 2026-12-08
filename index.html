@@ -441,6 +441,45 @@
       return `g${mois}${String(annee).slice(-2)}/${String(compteur).padStart(3, "0")}`;
     }
 
+    /* Numérotation basée sur bexio : avant d'attribuer un n°, on lit dans bexio la plus grande référence
+       au format exact g{mois}{AA}/NNN du mois actif, et le compteur local repart de là (prochain = +1). */
+    const sansAccents = t => String(t || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().trim();
+    const cleCompteur = (moisIdx, annee) => `bx_compteur_${annee}-${String(moisIdx + 1).padStart(2, "0")}`;
+    // Plus grand n° réellement envoyé à bexio pendant cette session, par mois : protège contre un délai
+    // d'apparition dans la liste bexio juste après une création (sinon risque de doublon).
+    const derniersEnvoyes = {};
+    // Lit tous les n° g{mois}{AA}/NNN dans bexio et renvoie le plus grand (0 si aucun, null si bexio est injoignable)
+    async function dernierNumeroBexio(token, moisIdx, annee) {
+      if (!token) return null;
+      // Format strict : g + mois (sans accents) + 2 chiffres d'année + "/" + au moins 3 chiffres. Le reste est ignoré.
+      const motif = new RegExp(`^g${sansAccents(MOIS_FR[moisIdx])}${String(annee).slice(-2)}/(\\d{3,})$`);
+      let max = 0;
+      try {
+        for (let offset = 0; offset < 50000; offset += 500) {
+          const r = await fetch(`/bexio-proxy?path=${encodeURIComponent("/4.0/purchase/bills?limit=500&offset=" + offset)}`, { headers: { "x-bexio-token": token, Accept: "application/json" } });
+          if (!r.ok) return null;
+          const liste = await r.json();
+          const arr = Array.isArray(liste) ? liste : (liste.data || []);
+          arr.forEach(b => [b.vendor_ref, b.document_no].forEach(v => {
+            const m = motif.exec(sansAccents(v));
+            if (m) { const n = parseInt(m[1], 10); if (n > max) max = n; } // comparaison numérique (016 > 009, 100 > 099)
+          }));
+          if (arr.length < 500) break;
+        }
+      } catch (_) { return null; }
+      return max;
+    }
+    // Aligne le compteur du mois actif sur bexio. Renvoie { ok, max } — ok=false si bexio n'a pas répondu (compteur local conservé).
+    async function synchroniserCompteurAvecBexio(token) {
+      const { moisIdx, annee } = getMoisActif();
+      const max = await dernierNumeroBexio(token, moisIdx, annee);
+      if (max === null) return { ok: false };
+      const cle = cleCompteur(moisIdx, annee);
+      const base = Math.max(max, derniersEnvoyes[cle] || 0);
+      localStorage.setItem(cle, String(base));
+      return { ok: true, max: base };
+    }
+
     // Écart de quelques centimes entre la somme des lignes et le total imprimé -> ligne d'arrondi automatique
     // (6896 pertes si le total est supérieur aux lignes, 6846 gains s'il est inférieur). Retourne l'écart restant.
     function ajouterLigneArrondi(doc) {
@@ -1496,7 +1535,10 @@ Important : pour chaque ticket/facture, ventile chaque ligne d'article vers le b
             return;
           }
 
-          parsed.numero_interne = genererNumeroFacture(); // facture classique uniquement
+          // Facture classique uniquement : n° = dernière référence du mois dans bexio + 1
+          setLoadingMsg("Recherche de la dernière référence dans bexio…");
+          const synchroNum = await synchroniserCompteurAvecBexio(token);
+          parsed.numero_interne = genererNumeroFacture();
 
           // Facture classique : avertissement (pas blocage) si même fournisseur+date+montant déjà scanné
           const sigFacture = signatureFacture(parsed.fournisseur, parsed.date_facture, parsed.montant_ttc);
@@ -1526,6 +1568,7 @@ Important : pour chaque ticket/facture, ventile chaque ligne d'article vers le b
           const avertissements = [];
           if (incoherent) avertissements.push(`⚠ INCOHÉRENCE DÉTECTÉE : la somme des lignes (${sommeLignesTtc.toFixed(2)} CHF) ne correspond pas au total extrait (${montantAnnonce.toFixed(2)} CHF), écart de ${ecart.toFixed(2)} CHF. Une catégorie a probablement été oubliée ou dédoublée — vérifie chaque ligne contre la facture papier avant de valider.`);
           if (ligneMelangee) avertissements.push("⚠ Une ligne semble mélanger boissons alcoolisées et articles non-alimentaires — vérifie et sépare-la manuellement si besoin (compte 4200 pour l'alcool).");
+          if (!synchroNum.ok) avertissements.push("⚠ bexio n'a pas répondu pour la numérotation : le n° " + parsed.numero_interne + " vient du compteur local, vérifie qu'il n'est pas déjà utilisé.");
           if (estPossibleDoublonFacture) avertissements.push("⚠ Cette facture ressemble à un scan déjà créé dans bexio (même fournisseur, date et montant) — vérifie avant de valider.");
           setError(avertissements.join(" "));
           setStep(3);
@@ -1539,9 +1582,13 @@ Important : pour chaque ticket/facture, ventile chaque ligne d'article vers le b
 
       // Charge la facture i du lot dans l'écran de revue ; le n° interne est attribué à ce moment-là
       // (compteur mensuel actuel), donc pas de numéro "brûlé" si tu abandonnes le lot en cours de route.
-      function chargerFactureLot(arr, i) {
+      async function chargerFactureLot(arr, i) {
         const el = arr[i];
         if (!el) return;
+        // Les factures du lot sont revues une par une : on relit bexio avant chacune, donc les n° se suivent (016, 017, 018…)
+        setLoading(true);
+        setLoadingMsg("Recherche de la dernière référence dans bexio…");
+        const synchroNum = await synchroniserCompteurAvecBexio(token);
         const d = { ...el.data, numero_interne: genererNumeroFacture() };
         setLotIdx(i);
         setLotNums(n => ({ ...n, [i]: d.numero_interne }));
@@ -1551,7 +1598,8 @@ Important : pour chaque ticket/facture, ventile chaque ligne d'article vers le b
         setSelectedAccount(accounts.find(a => a.code === d.compte_suggere_code) || null);
         setPaymentMode(d.reference_qr ? "QR" : d.iban ? "IBAN" : "MANUAL");
         const prefixe = arr.length > 1 ? `Facture ${i + 1}/${arr.length} du lot. ` : "";
-        setError(el.avert ? prefixe + el.avert : "");
+        const avertNum = synchroNum.ok ? "" : ` ⚠ bexio n'a pas répondu pour la numérotation : le n° ${d.numero_interne} vient du compteur local.`;
+        setError((el.avert ? prefixe + el.avert : "") + avertNum);
         setStep(3);
         setLoading(false);
         setLoadingMsg("");
@@ -1958,6 +2006,8 @@ Important : pour chaque ticket/facture, ventile chaque ligne d'article vers le b
           numeroBexioIdentique = numeroFinal === d.numero_interne;
 
           syncCompteurDepuisNumero(d.numero_interne);
+          // Mémorise le n° envoyé : la prochaine synchro bexio ne pourra pas redescendre en dessous
+          try { const act = getMoisActif(); const cle = cleCompteur(act.moisIdx, act.annee); const n = parseInt(localStorage.getItem(cle) || "0", 10); if (n > (derniersEnvoyes[cle] || 0)) derniersEnvoyes[cle] = n; } catch (_) {}
           const sigSet = chargerSignatures();
           sigSet.add(signatureFacture(d.fournisseur, d.date_facture, d.montant_ttc));
           sauverSignatures(sigSet);
@@ -2057,29 +2107,26 @@ Important : pour chaque ticket/facture, ventile chaque ligne d'article vers le b
       }, [step, token, recapMois.moisIdx, recapMois.annee, recapFin.moisIdx, recapFin.annee]);
 
       // Quand on revient sur un mois : on cherche dans bexio le plus grand n° g{mois}{aa}/NNN déjà utilisé, et le compteur repart de là (prochain = +1)
+      // Écran des tickets : les n° prévus affichés par enseigne sont recalés sur bexio dès l'ouverture
+      const [, setCompteurMaj] = useState(0);
+      useEffect(() => {
+        if (step !== 5 || !token) return;
+        let annule = false;
+        synchroniserCompteurAvecBexio(token).then(r => { if (!annule && r.ok) setCompteurMaj(x => x + 1); });
+        return () => { annule = true; };
+      }, [step, token]);
+
       async function synchroniserMoisDepuisBexio(moisIdx, annee) {
         setInfoMois("");
-        if (!token) return;
-        try {
-          const sans = t => t.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
-          const prefixe = `g${sans(MOIS_FR[moisIdx])}${String(annee).slice(-2)}/`;
-          let max = 0;
-          for (let offset = 0; offset < 2000; offset += 500) {
-            const r = await fetch(`/bexio-proxy?path=${encodeURIComponent("/4.0/purchase/bills?limit=500&offset=" + offset)}`, { headers: { "x-bexio-token": token, Accept: "application/json" } });
-            if (!r.ok) break;
-            const liste = await r.json();
-            const arr = Array.isArray(liste) ? liste : (liste.data || []);
-            arr.forEach(b => [b.vendor_ref, b.document_no].forEach(v => {
-              const t = sans(String(v || "").trim());
-              if (t.startsWith(prefixe)) { const n = parseInt(t.slice(prefixe.length), 10); if (n > max) max = n; }
-            }));
-            if (arr.length < 500) break;
-          }
-          if (max > 0) {
-            localStorage.setItem(`bx_compteur_${annee}-${String(moisIdx + 1).padStart(2, "0")}`, String(max));
-            setInfoMois(`Dernier n° dans bexio : g${MOIS_FR[moisIdx]}${String(annee).slice(-2)}/${String(max).padStart(3, "0")} → prochain : ${String(max + 1).padStart(3, "0")}`);
-          }
-        } catch (_) {}
+        const max = await dernierNumeroBexio(token, moisIdx, annee);
+        if (max === null) return;
+        const cle = cleCompteur(moisIdx, annee);
+        const base = Math.max(max, derniersEnvoyes[cle] || 0);
+        localStorage.setItem(cle, String(base));
+        const aa = String(annee).slice(-2);
+        setInfoMois(base > 0
+          ? `Dernier n° dans bexio : g${MOIS_FR[moisIdx]}${aa}/${String(base).padStart(3, "0")} → prochain : ${String(base + 1).padStart(3, "0")}`
+          : `Aucun n° g${MOIS_FR[moisIdx]}${aa}/… dans bexio → prochain : 001`);
       }
 
       async function chercherDoublons(d) {
@@ -2922,6 +2969,10 @@ Important : pour chaque ticket/facture, ventile chaque ligne d'article vers le b
                 setLoading(true);
                 setLoadingMsg("Consolidation en cours…");
                 try {
+                  setLoadingMsg("Recherche de la dernière référence dans bexio…");
+                  await synchroniserCompteurAvecBexio(token);
+                  setLoadingMsg("Consolidation en cours…");
+                  // Un n° par enseigne, à la suite : dernier n° bexio + 1, + 2, + 3…
                   const numerosPrevus = numerosTickets(Object.keys(parEnseigne), numeroOverrides);
                   for (const [enseigne, info] of Object.entries(parEnseigne)) {
                     const ticketsEnseigne = tickets.filter(t => t.fournisseur === enseigne);
