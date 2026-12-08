@@ -1643,9 +1643,46 @@ Important : pour chaque ticket/facture, ventile chaque ligne d'article vers le b
           }
 
           setLoadingMsg("Paramètres bexio…");
+          // Date de la facture (AAAA-MM-JJ) : nécessaire tout de suite pour charger les codes TVA valables à cette date
+          let dateFormatted = new Date().toISOString().split("T")[0];
+          if (d.date_facture) { const p = d.date_facture.split("."); if (p.length === 3) dateFormatted = `${p[2]}-${p[1]}-${p[0]}`; }
+          // Codes TVA : bexio garde plusieurs versions d'un même code (IPM81, IPM26…) avec des périodes de validité différentes.
+          // Si on envoie l'id d'une version non valable à la date de la facture, bexio affiche le bon taux mais refuse
+          // d'enregistrer tant qu'on ne l'a pas re-sélectionné à la main. On ne garde donc que les versions valables à cette date.
+          const hdrTaxes = { headers: { "x-bexio-token": token, Accept: "application/json" } };
+          let toutesTaxes = [];
+          try { const ta = await fetch(`/bexio-proxy?path=${encodeURIComponent("/3.0/taxes?limit=2000")}`, hdrTaxes); if (ta.ok) toutesTaxes = await ta.json(); } catch (_) {}
+          if (!Array.isArray(toutesTaxes)) toutesTaxes = [];
+          const [annF, moisF] = dateFormatted.split("-").map(n => parseInt(n, 10));
+          const valableALaDate = t => {
+            if (t.is_active === false) return false;
+            const debut = (t.start_year || 0) * 100 + (t.start_month || 1);
+            const fin = t.end_year ? t.end_year * 100 + (t.end_month || 12) : 999999;
+            const ref = annF * 100 + moisF;
+            return ref >= debut && ref <= fin;
+          };
           let taxRates = [];
-          const tr = await fetch(`/bexio-proxy?path=/3.0/taxes`, { headers: { "x-bexio-token": token, Accept: "application/json" } });
-          if (tr.ok) taxRates = await tr.json();
+          try {
+            const tr = await fetch(`/bexio-proxy?path=${encodeURIComponent(`/3.0/taxes?scope=active&date=${dateFormatted}&limit=2000`)}`, hdrTaxes);
+            if (tr.ok) taxRates = await tr.json();
+          } catch (_) {}
+          if (!Array.isArray(taxRates) || taxRates.length === 0) taxRates = toutesTaxes.filter(valableALaDate);
+          if (taxRates.length === 0) taxRates = toutesTaxes;
+          // Remplace un tax_id (éventuellement d'une version périmée) par la version du même code valable à la date de la facture
+          const taxeIdValide = (tid, taux) => {
+            if (tid != null && taxRates.some(t => String(t.id) === String(tid))) return tid;
+            if (tid != null) {
+              const ref = toutesTaxes.find(t => String(t.id) === String(tid)) || taxesBexio.find(t => String(t.id) === String(tid));
+              if (ref) {
+                const code = (ref.code || ref.name || "").trim().toLowerCase();
+                const memeCode = taxRates.filter(t => (t.code || t.name || "").trim().toLowerCase() === code);
+                const t = memeCode.find(x => Math.abs((parseFloat(x.value) || 0) - (parseFloat(ref.value) || 0)) < 0.01) || memeCode[0];
+                if (t) return t.id;
+                return findTaxId(parseFloat(ref.value) || 0);
+              }
+            }
+            return findTaxId(taux);
+          };
           const findTaxId = (rate) => {
             // Ligne sans TVA (0 %) : bexio exige le code « IP00 - Sans TVA », sinon la facture ne s'enregistre pas
             if (!(parseFloat(rate) > 0)) {
@@ -1680,8 +1717,6 @@ Important : pour chaque ticket/facture, ventile chaque ligne d'article vers le b
             if (ar.ok) { const aa = await ar.json(); const m = aa.find(a => a.account_no === acc.code); if (m) accountId = m.id; }
           }
 
-          let dateFormatted = new Date().toISOString().split("T")[0];
-          if (d.date_facture) { const p = d.date_facture.split("."); if (p.length === 3) dateFormatted = `${p[2]}-${p[1]}-${p[0]}`; }
           const dueDate = new Date(dateFormatted);
           dueDate.setDate(dueDate.getDate() + 30);
           let dueDateFormatted = dueDate.toISOString().split("T")[0];
@@ -1826,11 +1861,11 @@ Important : pour chaque ticket/facture, ventile chaque ligne d'article vers le b
               position: i, // bexio compte les lignes à partir de 0 (avec 1, la 1re ligne apparaît « 2 » et le formulaire ne la valide qu'après modification)
               // Description de ligne courte (limite de caractères bexio) : libellé tronqué, taux de TVA toujours conservé
               title: nettoyerTitre(texteBexio((lignes.length > 1 ? (libelleCourtCompte(l.compte_libelle) || d.description || d.fournisseur) : (d.description || d.fournisseur))).replace(/\s*\(?\d+([.,]\d+)?\s*%\)?/g, ""), limiteTitre) || nettoyerTitre(texteBexio(d.fournisseur), limiteTitre) || "Facture",
-              tax_id: l.tax_id || findTaxId(l.taux_tva),
+              tax_id: taxeIdValide(l.tax_id, l.taux_tva),
               // Impôt de la ligne calculé côté app : sans lui, l'interface bexio ne considère la ligne « validée » qu'après une modification manuelle de la description
               tax_calculated: (() => {
-                const tid = l.tax_id || findTaxId(l.taux_tva);
-                const tx = taxesBexio.find(x => String(x.id) === String(tid));
+                const tid = taxeIdValide(l.tax_id, l.taux_tva);
+                const tx = taxRates.find(x => String(x.id) === String(tid)) || taxesBexio.find(x => String(x.id) === String(tid));
                 const taux = tx ? (parseFloat(tx.value) || 0) : (parseFloat(l.taux_tva) || 0);
                 return r2((parseFloat(l.montant_ht) || 0) * taux / 100);
               })(),
